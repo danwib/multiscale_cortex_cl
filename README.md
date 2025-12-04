@@ -11,7 +11,7 @@ This repository tracks the staged build-out of a cortex/hippocampus-inspired con
 - `run_stage2.py`: handles both context pretraining (offline slow phase) and continual learning (teacher-forced online phase), optional fast scratchpad (Hebbian readout) plus teacher/self prompt diagnostics.
 - `stage3_fast_weights_experiment.py`: convenience script that runs baseline vs. fast-scratchpad experiments, prints the standard diagnostics, and performs fast-weight adaptation probes.
 - `stage3_task3_scratchpad_experiment.py`: Stage-3b experiment that freezes the slow cortex and evaluates scratchpad-only Task-3 adaptation on MNIST parity episodes.
-- `stage4_behavior_sleep_experiment.py`: Stage-4 behaviour/sleep schedule using replay buffers (C-only), alternating between behaviour (scratchpad for Task 3, no slow updates) and sleep (replay-based slow-weight updates) while tracking zero-shot accuracy.
+- `stage4_behavior_sleep_experiment.py`: Stage-4 behaviour/sleep schedule using replay buffers (C-only), alternating between behaviour (scratchpad for Task 3, no slow updates) and sleep (multi-task replay with fast weights disabled) while tracking zero-shot accuracy (see `docs/stage4b_report.md`).
 - `stage3_task3_scratchpad_experiment.py`: Stage-3b experiment that freezes the slow cortex and evaluates scratchpad-only Task-3 adaptation on MNIST parity episodes.
 
 ## Usage
