@@ -1,6 +1,6 @@
 import math
 from dataclasses import dataclass
-from typing import List, Optional, Sequence, Tuple
+from typing import List, Optional, Sequence, Tuple, Union
 
 import torch
 from torch import Tensor, nn
@@ -55,8 +55,15 @@ class LIFLayer(nn.Module):
         zeros = torch.zeros(batch_size, self.out_features, device=device)
         return LIFState(syn=zeros.clone(), mem=zeros.clone())
 
-    def forward(self, input_t: Tensor, state: LIFState) -> Tuple[Tensor, LIFState]:
+    def forward(
+        self,
+        input_t: Tensor,
+        state: LIFState,
+        context_bias: Optional[Tensor] = None,
+    ) -> Tuple[Tensor, LIFState]:
         cur = self.linear(input_t)
+        if context_bias is not None:
+            cur = cur + context_bias
         syn = self.alpha_syn * state.syn + cur
         mem = self.alpha_mem * state.mem + syn
         spike = SurrogateSpike.apply(mem - self.v_threshold, self.spike_slope)
@@ -65,7 +72,7 @@ class LIFLayer(nn.Module):
 
 
 class SNNClassifier(nn.Module):
-    """Multi-layer LIF spiking classifier with rate-coded readout."""
+    """Multi-layer LIF spiking classifier augmented with prompt conditioning."""
 
     def __init__(
         self,
@@ -74,6 +81,8 @@ class SNNClassifier(nn.Module):
         output_size: int,
         time_steps: int = 10,
         spike_slope: float = 3.0,
+        num_tasks: int = 2,
+        prompt_dim: int = 32,
     ):
         super().__init__()
         if not hidden_sizes:
@@ -83,7 +92,10 @@ class SNNClassifier(nn.Module):
         self.hidden_sizes = list(hidden_sizes)
         self.output_size = output_size
         self.time_steps = time_steps
+        self.num_tasks = num_tasks
+        self.prompt_dim = prompt_dim
         self.hidden_layers = nn.ModuleList()
+        self.context_projections = nn.ModuleList()
         prev_size = input_size
         for hidden_size in hidden_sizes:
             self.hidden_layers.append(
@@ -93,18 +105,23 @@ class SNNClassifier(nn.Module):
                     spike_slope=spike_slope,
                 )
             )
+            self.context_projections.append(nn.Linear(prompt_dim, hidden_size))
             prev_size = hidden_size
         self.readout = nn.Linear(prev_size, output_size)
+        self.context_head = nn.Linear(prev_size, num_tasks)
+        self.task_embedding = nn.Embedding(num_tasks, prompt_dim)
 
     def forward(
         self,
         x: Tensor,
+        prompt: Tensor,
         return_spike_history: bool = False,
         noise_std: float = 0.0,
-    ) -> Tuple[Tensor, Optional[List[Tensor]]]:
+    ) -> Tuple[Tensor, Tensor, Optional[List[Tensor]]]:
         """
         Args:
             x: Batch of images with shape [B, C, H, W] or already flattened.
+            prompt: Prompt/context vectors (z_t) of shape [B, prompt_dim].
             return_spike_history: If True, also return total spikes per neuron accumulated over time.
             noise_std: Standard deviation of Gaussian noise applied to inputs each timestep (simple stochastic encoding).
         """
@@ -120,22 +137,51 @@ class SNNClassifier(nn.Module):
                 torch.zeros(batch_size, layer.out_features, device=device)
                 for layer in self.hidden_layers
             ]
-
         logits_acc = torch.zeros(batch_size, self.output_size, device=device)
+        context_biases = [proj(prompt) for proj in self.context_projections]
+        last_layer_acc = torch.zeros(batch_size, self.hidden_layers[-1].out_features, device=device)
         for _ in range(self.time_steps):
             input_t = x
             if noise_std > 0:
                 input_t = input_t + noise_std * torch.randn_like(input_t)
             hidden = input_t
             for idx, layer in enumerate(self.hidden_layers):
-                spike, states[idx] = layer(hidden, states[idx])
+                spike, states[idx] = layer(hidden, states[idx], context_bias=context_biases[idx])
                 hidden = spike
                 if spike_acc is not None:
                     spike_acc[idx] += spike
+                if idx == len(self.hidden_layers) - 1:
+                    last_layer_acc += spike
             logits_acc += self.readout(hidden)
 
         logits = logits_acc / self.time_steps
-        return logits, spike_acc
+        context_features = last_layer_acc / self.time_steps
+        task_logits = self.context_head(context_features)
+        return logits, task_logits, spike_acc
 
     def get_hidden_layers(self) -> List[LIFLayer]:
         return list(self.hidden_layers)
+
+    def get_prompt(
+        self,
+        task_id: Union[int, Tensor],
+        batch_size: Optional[int] = None,
+        device: Optional[torch.device] = None,
+    ) -> Tensor:
+        """
+        Returns prompt embeddings for the provided task IDs.
+
+        Args:
+            task_id: Integer task identifier or LongTensor of ids.
+            batch_size: Required if task_id is an int.
+            device: Device for the generated tensor.
+        """
+        if isinstance(task_id, int):
+            if batch_size is None:
+                raise ValueError("batch_size is required when task_id is an int.")
+            if device is None:
+                device = self.task_embedding.weight.device
+            ids = torch.full((batch_size,), task_id, dtype=torch.long, device=device)
+        else:
+            ids = task_id.to(self.task_embedding.weight.device)
+        return self.task_embedding(ids)

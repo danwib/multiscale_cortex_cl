@@ -25,6 +25,7 @@ def compute_spike_rate_importance(
     model: SNNClassifier,
     data_loader,
     device: torch.device,
+    task_id: int,
 ) -> List[Tensor]:
     """Average spike rate per neuron under Task-1 data."""
     model.eval()
@@ -36,8 +37,10 @@ def compute_spike_rate_importance(
     with torch.no_grad():
         for batch_x, _ in data_loader:
             batch_x = batch_x.to(device)
-            _, spike_history = model(
+            prompt = model.get_prompt(task_id=task_id, batch_size=batch_x.size(0), device=device)
+            _, _, spike_history = model(
                 batch_x,
+                prompt,
                 return_spike_history=True,
                 noise_std=0.0,
             )
@@ -84,3 +87,8 @@ def apply_gradient_gates(
     for param in model.readout.parameters():
         if param.grad is not None:
             param.grad.mul_(global_gate)
+
+    if hasattr(model, "context_head"):
+        for param in model.context_head.parameters():
+            if param.grad is not None:
+                param.grad.mul_(global_gate)
