@@ -87,8 +87,10 @@ def apply_gradient_gates(
     for param in model.readout.parameters():
         if param.grad is not None:
             param.grad.mul_(global_gate)
-
-    if hasattr(model, "context_head"):
-        for param in model.context_head.parameters():
+    for module_name in ["context_head", "context_input", "context_rnn", "task_embedding"]:
+        module = getattr(model, module_name, None)
+        if module is None:
+            continue
+        for param in module.parameters():
             if param.grad is not None:
                 param.grad.mul_(global_gate)

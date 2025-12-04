@@ -4,8 +4,11 @@ from copy import deepcopy
 from dataclasses import dataclass
 from typing import Dict, List, Tuple
 
+import random
+
 import torch
 from torch import nn
+import torch.nn.functional as F
 
 from .data_utils import TaskBuffer
 from .models.snn import SNNClassifier
@@ -18,6 +21,9 @@ class TaskConfig:
     noise_std: float = 0.1
     log_interval: int = 100
     lambda_ctx: float = 0.1
+    lambda_z: float = 0.1
+    teacher_forcing_start: float = 1.0
+    teacher_forcing_end: float = 0.0
 
 
 @dataclass
@@ -45,16 +51,25 @@ def train_task(
     stats = []
     for epoch in range(config.epochs):
         model.train()
+        model.reset_context_state()
+        tf_prob = _teacher_forcing_prob(config, epoch, config.epochs)
         for batch_idx, (batch_x, batch_y) in enumerate(data_loader):
             batch_x = batch_x.to(device)
             batch_y = batch_y.to(device)
             optimizer.zero_grad()
-            prompt = model.get_prompt(task_id=task_id, batch_size=batch_x.size(0), device=device)
+            teacher_prompt = model.get_prompt(
+                task_id=task_id, batch_size=batch_x.size(0), device=device
+            )
+            inferred_prompt, _ = model.infer_prompt(batch_x, update_state=True)
+            use_teacher_prompt = random.random() < tf_prob
+            prompt = teacher_prompt if use_teacher_prompt else inferred_prompt
+
             logits, task_logits, _ = model(batch_x, prompt, noise_std=config.noise_std)
             loss_class = criterion(logits, batch_y)
             ctx_targets = torch.full((batch_x.size(0),), task_id, dtype=torch.long, device=device)
             loss_context = context_criterion(task_logits, ctx_targets)
-            loss = loss_class + config.lambda_ctx * loss_context
+            z_match = F.mse_loss(inferred_prompt, teacher_prompt)
+            loss = loss_class + config.lambda_ctx * loss_context + config.lambda_z * z_match
             loss.backward()
             optimizer.step()
 
@@ -68,8 +83,11 @@ def train_task(
                         "loss": loss.item(),
                         "cls_loss": loss_class.item(),
                         "ctx_loss": loss_context.item(),
+                        "z_match": z_match.item(),
                         "acc": acc,
                         "ctx_acc": ctx_acc,
+                        "teacher_prompt_prob": tf_prob,
+                        "used_teacher_prompt": use_teacher_prompt,
                     }
                 )
     return stats
@@ -80,6 +98,7 @@ def evaluate(
     data_loader,
     device: torch.device,
     task_id: int,
+    use_self_prompt: bool = False,
 ) -> Tuple[float, float, float]:
     model.eval()
     criterion = nn.CrossEntropyLoss()
@@ -89,11 +108,15 @@ def evaluate(
     total_correct = 0
     total_ctx_correct = 0
     total_samples = 0
+    model.reset_context_state()
     with torch.no_grad():
         for x, y in data_loader:
             x = x.to(device)
             y = y.to(device)
-            prompt = model.get_prompt(task_id=task_id, batch_size=x.size(0), device=device)
+            if use_self_prompt:
+                prompt, _ = model.infer_prompt(x, update_state=True)
+            else:
+                prompt = model.get_prompt(task_id=task_id, batch_size=x.size(0), device=device)
             logits, task_logits, _ = model(x, prompt, noise_std=0.0)
             loss = criterion(logits, y)
             ctx_targets = torch.full((x.size(0),), task_id, dtype=torch.long, device=device)
@@ -114,6 +137,7 @@ def snapshot_teacher(model: SNNClassifier) -> SNNClassifier:
     teacher = deepcopy(model)
     for param in teacher.parameters():
         param.requires_grad_(False)
+    teacher.reset_context_state()
     teacher.eval()
     return teacher
 
@@ -142,39 +166,53 @@ def train_task2_with_stability(
     stats = []
     for epoch in range(config.epochs):
         model.train()
+        model.reset_context_state()
+        teacher.reset_context_state()
+        tf_prob = _teacher_forcing_prob(config, epoch, config.epochs)
         for batch_idx, (x2, y2) in enumerate(task_loader):
             x2 = x2.to(device)
             y2 = y2.to(device)
             optimizer.zero_grad()
 
-            prompt_task2 = model.get_prompt(task_id=task2_id, batch_size=x2.size(0), device=device)
+            teacher_prompt = model.get_prompt(task_id=task2_id, batch_size=x2.size(0), device=device)
+            inferred_prompt, _ = model.infer_prompt(x2, update_state=True)
+            use_teacher_prompt = random.random() < tf_prob
+            prompt_task2 = teacher_prompt if use_teacher_prompt else inferred_prompt
             logits2, task_logits2, _ = model(x2, prompt_task2, noise_std=config.noise_std)
             task_loss = criterion(logits2, y2)
             ctx_targets = torch.full((x2.size(0),), task2_id, dtype=torch.long, device=device)
             ctx_loss = context_criterion(task_logits2, ctx_targets)
+            z_match = F.mse_loss(inferred_prompt, teacher_prompt)
 
             buf_x, _ = task_buffer.sample(stability.buffer_batch_size)
             buf_x = buf_x.to(device)
             with torch.no_grad():
+                teacher.reset_context_state()
                 teacher_prompt = teacher.get_prompt(
                     task_id=buffer_task_id, batch_size=buf_x.size(0), device=device
                 )
                 teacher_logits, _, _ = teacher(buf_x, teacher_prompt, noise_std=0.0)
-            student_prompt = model.get_prompt(
+            student_teacher_prompt = model.get_prompt(
                 task_id=buffer_task_id, batch_size=buf_x.size(0), device=device
             )
+            zero_hidden = buf_x.new_zeros(buf_x.size(0), model.context_hidden_dim)
+            inferred_buffer_prompt, _ = model.infer_prompt(
+                buf_x, update_state=False, hidden_state=zero_hidden
+            )
             student_logits, buffer_ctx_logits, _ = model(
-                buf_x, student_prompt, noise_std=config.noise_std
+                buf_x, student_teacher_prompt, noise_std=config.noise_std
             )
             buffer_ctx_targets = torch.full(
                 (buf_x.size(0),), buffer_task_id, dtype=torch.long, device=device
             )
             distill = distillation_loss(student_logits, teacher_logits)
             buffer_ctx_loss = context_criterion(buffer_ctx_logits, buffer_ctx_targets)
+            buffer_z_match = F.mse_loss(inferred_buffer_prompt, student_teacher_prompt)
             total_loss = (
                 task_loss
                 + stability.lambda_distill * distill
                 + config.lambda_ctx * (ctx_loss + buffer_ctx_loss)
+                + config.lambda_z * (z_match + buffer_z_match)
             )
 
             total_loss.backward()
@@ -193,10 +231,22 @@ def train_task2_with_stability(
                         "task_loss": task_loss.item(),
                         "distill_loss": distill.item(),
                         "ctx_loss": ctx_loss.item(),
+                        "buffer_ctx_loss": buffer_ctx_loss.item(),
+                        "z_match": z_match.item(),
+                        "buffer_z_match": buffer_z_match.item(),
                         "acc": acc,
                         "ctx_acc": ctx_acc,
-                        "buffer_ctx_loss": buffer_ctx_loss.item(),
                         "global_gate": global_gate.item(),
+                        "teacher_prompt_prob": tf_prob,
                     }
                 )
     return stats
+
+
+def _teacher_forcing_prob(config: TaskConfig, epoch_idx: int, total_epochs: int) -> float:
+    if total_epochs <= 1:
+        return config.teacher_forcing_end
+    frac = epoch_idx / max(1, total_epochs - 1)
+    return config.teacher_forcing_start + frac * (
+        config.teacher_forcing_end - config.teacher_forcing_start
+    )

@@ -18,7 +18,7 @@ from cl_brain.utils import GateHyperParams, build_neuron_gates, compute_spike_ra
 
 
 def parse_args():
-    parser = argparse.ArgumentParser(description="Stage-1 contextual SNN continual learning")
+    parser = argparse.ArgumentParser(description="Stage-2 self-prompted SNN continual learner")
     parser.add_argument("--data-dir", type=str, default="./data")
     parser.add_argument("--batch-size", type=int, default=128)
     parser.add_argument("--epochs-task1", type=int, default=5)
@@ -31,12 +31,17 @@ def parse_args():
     parser.add_argument("--buffer-batch", type=int, default=256)
     parser.add_argument("--lambda-distill", type=float, default=2.0)
     parser.add_argument("--lambda-ctx", type=float, default=0.5)
+    parser.add_argument("--lambda-z", type=float, default=1.0)
     parser.add_argument("--gate-beta", type=float, default=3.0)
     parser.add_argument("--gate-gamma", type=float, default=3.0)
     parser.add_argument("--prompt-dim", type=int, default=64)
+    parser.add_argument("--context-hidden-dim", type=int, default=256)
+    parser.add_argument("--teacher-forcing-start", type=float, default=1.0)
+    parser.add_argument("--teacher-forcing-end", type=float, default=0.0)
     parser.add_argument("--device", type=str, default="cuda")
     parser.add_argument("--log-interval", type=int, default=100)
     parser.add_argument("--save-dir", type=str, default="./artifacts")
+    parser.add_argument("--context-prime-steps", type=int, default=3)
     return parser.parse_args()
 
 
@@ -46,6 +51,7 @@ def main():
     task1_loader, task2_loader = get_split_mnist(
         data_dir=args.data_dir,
         batch_size=args.batch_size,
+        num_workers=0,
     )
 
     model = SNNClassifier(
@@ -55,6 +61,7 @@ def main():
         time_steps=args.time_steps,
         prompt_dim=args.prompt_dim,
         num_tasks=2,
+        context_hidden_dim=args.context_hidden_dim,
     ).to(device)
 
     optimizer = torch.optim.Adam(model.parameters(), lr=args.lr)
@@ -64,14 +71,16 @@ def main():
         noise_std=args.noise_std,
         log_interval=args.log_interval,
         lambda_ctx=args.lambda_ctx,
+        lambda_z=args.lambda_z,
+        teacher_forcing_start=args.teacher_forcing_start,
+        teacher_forcing_end=args.teacher_forcing_end,
     )
-    print("Training Task 1 (context-conditioned)...")
+    print("Training Task 1 with teacher-forced prompts...")
     train_task(model, task1_loader, device, optimizer, task1_config, task_id=0)
-    task1_metrics = evaluate(model, task1_loader, device, task_id=0)
-    print(
-        f"Task 1 eval -> loss={task1_metrics[0]:.4f}, acc={task1_metrics[1]*100:.2f}%, "
-        f"context_acc={task1_metrics[2]*100:.2f}%"
-    )
+    task1_teacher_metrics = evaluate(model, task1_loader, device, task_id=0, use_self_prompt=False)
+    task1_self_metrics = evaluate(model, task1_loader, device, task_id=0, use_self_prompt=True)
+    print_metrics("Task 1 eval (teacher prompts)", task1_teacher_metrics)
+    print_metrics("Task 1 eval (self prompts)", task1_self_metrics)
 
     print("Building Task-1 buffer and neuron importance estimates...")
     task1_labels = list(range(5))
@@ -96,13 +105,16 @@ def main():
         noise_std=args.noise_std,
         log_interval=args.log_interval,
         lambda_ctx=args.lambda_ctx,
+        lambda_z=args.lambda_z,
+        teacher_forcing_start=args.teacher_forcing_start,
+        teacher_forcing_end=args.teacher_forcing_end,
     )
     stability = StabilityConfig(
         lambda_distill=args.lambda_distill,
         buffer_batch_size=args.buffer_batch,
         gate_hparams=gate_hparams,
     )
-    print("Training Task 2 with stability + context prompts...")
+    print("Training Task 2 with stability, distillation, and scheduled self-prompting...")
     train_task2_with_stability(
         model=model,
         teacher=teacher,
@@ -116,55 +128,67 @@ def main():
         task2_id=1,
         buffer_task_id=0,
     )
-    task2_metrics = evaluate(model, task2_loader, device, task_id=1)
-    task1_after_metrics = evaluate(model, task1_loader, device, task_id=0)
-    print(
-        f"Task 2 eval -> loss={task2_metrics[0]:.4f}, acc={task2_metrics[1]*100:.2f}%, "
-        f"context_acc={task2_metrics[2]*100:.2f}%"
-    )
-    print(
-        f"Task 1 after Task 2 -> loss={task1_after_metrics[0]:.4f}, "
-        f"acc={task1_after_metrics[1]*100:.2f}%, context_acc={task1_after_metrics[2]*100:.2f}%"
-    )
+    task2_teacher_metrics = evaluate(model, task2_loader, device, task_id=1, use_self_prompt=False)
+    task2_self_metrics = evaluate(model, task2_loader, device, task_id=1, use_self_prompt=True)
+    task1_after_teacher = evaluate(model, task1_loader, device, task_id=0, use_self_prompt=False)
+    task1_after_self = evaluate(model, task1_loader, device, task_id=0, use_self_prompt=True)
+    print_metrics("Task 2 eval (teacher prompts)", task2_teacher_metrics)
+    print_metrics("Task 2 eval (self prompts)", task2_self_metrics)
+    print_metrics("Task 1 after Task 2 (teacher prompts)", task1_after_teacher)
+    print_metrics("Task 1 after Task 2 (self prompts)", task1_after_self)
 
-    run_context_probe(model, task1_loader, task2_loader, device)
+    run_context_probe(model, task1_loader, task2_loader, device, args.context_prime_steps)
     save_dir = Path(args.save_dir)
     save_dir.mkdir(parents=True, exist_ok=True)
-    torch.save(model.state_dict(), save_dir / "stage1_model.pt")
+    torch.save(model.state_dict(), save_dir / "stage2_model.pt")
     report = {
-        "task1_metrics": task1_metrics,
-        "task1_after_task2": task1_after_metrics,
-        "task2_metrics": task2_metrics,
+        "task1_teacher": task1_teacher_metrics,
+        "task1_self": task1_self_metrics,
+        "task2_teacher": task2_teacher_metrics,
+        "task2_self": task2_self_metrics,
+        "task1_after_teacher": task1_after_teacher,
+        "task1_after_self": task1_after_self,
     }
     with (save_dir / "metrics.json").open("w") as f:
         json.dump(report, f, indent=2)
     print(f"Artifacts stored in {save_dir.resolve()}")
 
 
-def run_context_probe(model, task1_loader, task2_loader, device):
-    """Quick checks that prompts drive distinct behaviours and the context head is accurate."""
+def print_metrics(prefix, metrics):
+    loss, acc, ctx_acc = metrics
+    print(f"{prefix}: loss={loss:.4f}, acc={acc*100:.2f}%, context_acc={ctx_acc*100:.2f}%")
+
+
+def run_context_probe(model, task1_loader, task2_loader, device, prime_steps):
+    """Demonstrate that self-prompted context changes behaviour after different histories."""
     model.eval()
     with torch.no_grad():
-        task1_sample = next(iter(task1_loader))[0][:1].to(device)
-        task2_sample = next(iter(task2_loader))[0][:1].to(device)
-        prompt_t1 = model.get_prompt(task_id=0, batch_size=1, device=device)
-        prompt_t2 = model.get_prompt(task_id=1, batch_size=1, device=device)
-
-        logits_t1_prompt_t1, ctx_logits_t1, _ = model(task1_sample, prompt_t1, noise_std=0.0)
-        logits_t1_prompt_t2, ctx_logits_t1_alt, _ = model(task1_sample, prompt_t2, noise_std=0.0)
-        diff_t1 = (logits_t1_prompt_t1 - logits_t1_prompt_t2).abs().mean().item()
+        sample = next(iter(task1_loader))[0][:1].to(device)
+        logits_t1_ctx, ctx_pred_t1 = _prime_and_run(model, task1_loader, sample, device, prime_steps)
+        logits_t2_ctx, ctx_pred_t2 = _prime_and_run(model, task2_loader, sample, device, prime_steps)
+        diff = (logits_t1_ctx - logits_t2_ctx).abs().mean().item()
         print(
-            f"[Context probe] Task-1 sample with prompts (0 vs 1) -> mean |Δlogits|={diff_t1:.4f}, "
-            f"ctx preds=({ctx_logits_t1.argmax().item()}, {ctx_logits_t1_alt.argmax().item()})"
+            "[Context probe] Same Task-1 sample after priming with Task 1 vs Task 2 -> "
+            f"mean |Δlogits|={diff:.4f}, ctx preds=({ctx_pred_t1}, {ctx_pred_t2})"
         )
 
-        logits_t2_prompt_t1, ctx_logits_t2_alt, _ = model(task2_sample, prompt_t1, noise_std=0.0)
-        logits_t2_prompt_t2, ctx_logits_t2, _ = model(task2_sample, prompt_t2, noise_std=0.0)
-        diff_t2 = (logits_t2_prompt_t1 - logits_t2_prompt_t2).abs().mean().item()
-        print(
-            f"[Context probe] Task-2 sample with prompts (0 vs 1) -> mean |Δlogits|={diff_t2:.4f}, "
-            f"ctx preds=({ctx_logits_t2_alt.argmax().item()}, {ctx_logits_t2.argmax().item()})"
-        )
+
+def _prime_and_run(model, loader, sample, device, steps):
+    iterator = iter(loader)
+    model.reset_context_state()
+    for _ in range(steps):
+        try:
+            x, _ = next(iterator)
+        except StopIteration:
+            iterator = iter(loader)
+            x, _ = next(iterator)
+        x = x.to(device)
+        prompt, _ = model.infer_prompt(x, update_state=True)
+        model(x, prompt, noise_std=0.0)
+    prompt_sample, _ = model.infer_prompt(sample, update_state=True)
+    logits, ctx_logits, _ = model(sample, prompt_sample, noise_std=0.0)
+    ctx_pred = ctx_logits.argmax(dim=-1).item()
+    return logits, ctx_pred
 
 
 if __name__ == "__main__":

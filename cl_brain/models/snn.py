@@ -83,6 +83,7 @@ class SNNClassifier(nn.Module):
         spike_slope: float = 3.0,
         num_tasks: int = 2,
         prompt_dim: int = 32,
+        context_hidden_dim: int = 128,
     ):
         super().__init__()
         if not hidden_sizes:
@@ -94,6 +95,7 @@ class SNNClassifier(nn.Module):
         self.time_steps = time_steps
         self.num_tasks = num_tasks
         self.prompt_dim = prompt_dim
+        self.context_hidden_dim = context_hidden_dim
         self.hidden_layers = nn.ModuleList()
         self.context_projections = nn.ModuleList()
         prev_size = input_size
@@ -110,6 +112,13 @@ class SNNClassifier(nn.Module):
         self.readout = nn.Linear(prev_size, output_size)
         self.context_head = nn.Linear(prev_size, num_tasks)
         self.task_embedding = nn.Embedding(num_tasks, prompt_dim)
+        self.context_input = nn.Linear(input_size, context_hidden_dim)
+        self.context_rnn = ContextRNN(
+            input_dim=context_hidden_dim,
+            hidden_dim=context_hidden_dim,
+            prompt_dim=prompt_dim,
+        )
+        self._context_hidden: Optional[Tensor] = None
 
     def forward(
         self,
@@ -185,3 +194,69 @@ class SNNClassifier(nn.Module):
         else:
             ids = task_id.to(self.task_embedding.weight.device)
         return self.task_embedding(ids)
+
+    def infer_prompt(
+        self,
+        x: Tensor,
+        update_state: bool = True,
+        hidden_state: Optional[Tensor] = None,
+    ) -> Tuple[Tensor, Tensor]:
+        """
+        Infer a prompt from the current context RNN given an input batch.
+
+        Args:
+            x: Batch of images [B, ...].
+            update_state: Whether to persist the resulting hidden state internally.
+            hidden_state: Optional hidden state override (used for probes).
+        Returns:
+            Tuple of (prompt, new_hidden_state).
+        """
+        batch_size = x.shape[0]
+        if x.dim() > 2:
+            flat = x.view(batch_size, -1)
+        else:
+            flat = x
+        ctx_input = torch.tanh(self.context_input(flat))
+        if hidden_state is None:
+            if self._context_hidden is None:
+                expanded_hidden = ctx_input.new_zeros(batch_size, self.context_hidden_dim)
+            else:
+                expanded_hidden = self._context_hidden.to(ctx_input.device).unsqueeze(0).expand(
+                    batch_size, -1
+                )
+        else:
+            expanded_hidden = hidden_state
+            if expanded_hidden.dim() == 2 and expanded_hidden.size(0) == batch_size:
+                pass
+            elif expanded_hidden.dim() == 1:
+                expanded_hidden = expanded_hidden.unsqueeze(0).expand(batch_size, -1)
+            else:
+                raise ValueError("context hidden_state must be shape [B, H] or [H]")
+        prompt, new_hidden = self.context_rnn(ctx_input, expanded_hidden)
+        if update_state:
+            self._context_hidden = new_hidden[0].detach()
+        return prompt, new_hidden
+
+    def reset_context_state(self) -> None:
+        self._context_hidden = None
+
+class ContextRNN(nn.Module):
+    """GRU-based context encoder that emits prompt vectors."""
+
+    def __init__(self, input_dim: int, hidden_dim: int, prompt_dim: int):
+        super().__init__()
+        self.hidden_dim = hidden_dim
+        self.gru_cell = nn.GRUCell(input_dim, hidden_dim)
+        self.to_prompt = nn.Linear(hidden_dim, prompt_dim)
+
+    def forward(
+        self,
+        ctx_input: Tensor,
+        hidden_state: Optional[Tensor],
+    ) -> Tuple[Tensor, Tensor]:
+        batch_size = ctx_input.shape[0]
+        if hidden_state is None:
+            hidden_state = ctx_input.new_zeros(batch_size, self.hidden_dim)
+        new_hidden = self.gru_cell(ctx_input, hidden_state)
+        prompt = self.to_prompt(new_hidden)
+        return prompt, new_hidden
