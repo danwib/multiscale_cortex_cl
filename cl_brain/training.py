@@ -4,7 +4,6 @@ from copy import deepcopy
 from dataclasses import dataclass
 from typing import Dict, List, Tuple
 
-from itertools import zip_longest
 
 import random
 
@@ -70,6 +69,7 @@ def train_task(
             batch_x = batch_x.to(device)
             batch_y = batch_y.to(device)
             optimizer.zero_grad()
+            model.reset_fast_weights(task_id)
             teacher_prompt = model.get_prompt(
                 task_id=task_id, batch_size=batch_x.size(0), device=device
             )
@@ -82,7 +82,10 @@ def train_task(
                 prompt = teacher_prompt if use_teacher_prompt else inferred_prompt
                 used_teacher_prompt = use_teacher_prompt
 
-            logits, task_logits, _ = model(batch_x, prompt, noise_std=config.noise_std)
+            logits, task_logits, _ = model(
+                batch_x, prompt, task_id=task_id, noise_std=config.noise_std
+            )
+            readout_rep = model.get_readout_representation()
             loss_class = criterion(logits, batch_y)
             ctx_targets = torch.full((batch_x.size(0),), task_id, dtype=torch.long, device=device)
             loss_context = context_criterion(task_logits, ctx_targets)
@@ -108,6 +111,7 @@ def train_task(
                         "used_teacher_prompt": used_teacher_prompt,
                     }
                 )
+            model.fast_hebbian_update(batch_y, task_id=task_id, representation=readout_rep)
     return stats
 
 
@@ -131,11 +135,12 @@ def evaluate(
         for x, y in data_loader:
             x = x.to(device)
             y = y.to(device)
+            model.reset_fast_weights(task_id)
             if use_self_prompt:
                 prompt, _ = model.infer_prompt(x, update_state=True)
             else:
                 prompt = model.get_prompt(task_id=task_id, batch_size=x.size(0), device=device)
-            logits, task_logits, _ = model(x, prompt, noise_std=0.0)
+            logits, task_logits, _ = model(x, prompt, task_id=task_id, noise_std=0.0)
             loss = criterion(logits, y)
             ctx_targets = torch.full((x.size(0),), task_id, dtype=torch.long, device=device)
             ctx_loss = context_criterion(task_logits, ctx_targets)
@@ -144,6 +149,7 @@ def evaluate(
             total_correct += (logits.argmax(dim=-1) == y).sum().item()
             total_ctx_correct += (task_logits.argmax(dim=-1) == ctx_targets).sum().item()
             total_samples += x.size(0)
+            model.fast_hebbian_update(y, task_id=task_id)
     avg_loss = total_loss / max(1, total_samples)
     avg_ctx_loss = total_ctx_loss / max(1, total_samples)
     acc = total_correct / max(1, total_samples)
@@ -191,25 +197,31 @@ def train_task2_with_stability(
             x2 = x2.to(device)
             y2 = y2.to(device)
             optimizer.zero_grad()
-
+            model.reset_fast_weights(task2_id)
             teacher_prompt = model.get_prompt(
                 task_id=task2_id, batch_size=x2.size(0), device=device
             )
             inferred_prompt, _ = model.infer_prompt(x2, update_state=True)
-            logits2, task_logits2, _ = model(x2, teacher_prompt, noise_std=config.noise_std)
+            logits2, task_logits2, _ = model(
+                x2, teacher_prompt, task_id=task2_id, noise_std=config.noise_std
+            )
+            rep_task2 = model.get_readout_representation()
             task_loss = criterion(logits2, y2)
             ctx_targets = torch.full((x2.size(0),), task2_id, dtype=torch.long, device=device)
             ctx_loss = context_criterion(task_logits2, ctx_targets)
             z_match = F.mse_loss(inferred_prompt, teacher_prompt)
 
-            buf_x, _ = task_buffer.sample(stability.buffer_batch_size)
+            buf_x, buf_y = task_buffer.sample(stability.buffer_batch_size)
             buf_x = buf_x.to(device)
+            buf_y = buf_y.to(device)
             with torch.no_grad():
                 teacher.reset_context_state()
                 teacher_prompt = teacher.get_prompt(
                     task_id=buffer_task_id, batch_size=buf_x.size(0), device=device
                 )
-                teacher_logits, _, _ = teacher(buf_x, teacher_prompt, noise_std=0.0)
+                teacher_logits, _, _ = teacher(
+                    buf_x, teacher_prompt, task_id=buffer_task_id, noise_std=0.0
+                )
             student_teacher_prompt = model.get_prompt(
                 task_id=buffer_task_id, batch_size=buf_x.size(0), device=device
             )
@@ -217,9 +229,14 @@ def train_task2_with_stability(
             inferred_buffer_prompt, _ = model.infer_prompt(
                 buf_x, update_state=False, hidden_state=zero_hidden
             )
+            model.reset_fast_weights(buffer_task_id)
             student_logits, buffer_ctx_logits, _ = model(
-                buf_x, student_teacher_prompt, noise_std=config.noise_std
+                buf_x,
+                student_teacher_prompt,
+                task_id=buffer_task_id,
+                noise_std=config.noise_std,
             )
+            rep_buffer = model.get_readout_representation()
             buffer_ctx_targets = torch.full(
                 (buf_x.size(0),), buffer_task_id, dtype=torch.long, device=device
             )
@@ -237,6 +254,8 @@ def train_task2_with_stability(
             global_gate = stability.gate_hparams.global_gate(distill)
             apply_gradient_gates(model, neuron_gates, global_gate)
             optimizer.step()
+            model.fast_hebbian_update(y2, task_id=task2_id, representation=rep_task2)
+            model.fast_hebbian_update(buf_y, task_id=buffer_task_id, representation=rep_buffer)
 
             if (batch_idx + 1) % config.log_interval == 0:
                 acc = accuracy_from_logits(logits2.detach(), y2)
@@ -288,6 +307,7 @@ def train_context_module(
             _mixed_task_batches(task1_loader, task2_loader)
         ):
             batch_x = batch_x.to(device)
+            model.reset_fast_weights(task_id)
             task_labels = torch.full(
                 (batch_x.size(0),), task_id, dtype=torch.long, device=device
             )
@@ -296,7 +316,9 @@ def train_context_module(
             inferred_prompt, _ = model.infer_prompt(
                 batch_x, update_state=False, hidden_state=zero_hidden
             )
-            logits, task_logits, _ = model(batch_x, teacher_prompt, noise_std=config.noise_std)
+            logits, task_logits, _ = model(
+                batch_x, teacher_prompt, task_id=task_id, noise_std=config.noise_std
+            )
             ctx_loss = criterion(task_logits, task_labels)
             z_loss = F.mse_loss(inferred_prompt, teacher_prompt)
             loss = config.lambda_ctx * ctx_loss + config.lambda_z * z_loss

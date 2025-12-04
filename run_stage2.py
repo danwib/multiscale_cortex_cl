@@ -38,6 +38,10 @@ def parse_args():
     parser.add_argument("--gate-gamma", type=float, default=3.0)
     parser.add_argument("--prompt-dim", type=int, default=64)
     parser.add_argument("--context-hidden-dim", type=int, default=256)
+    parser.add_argument("--use-fast-weights", action="store_true")
+    parser.add_argument("--fast-lr", type=float, default=0.05)
+    parser.add_argument("--fast-decay", type=float, default=0.2)
+    parser.add_argument("--fast-per-task", action="store_true")
     parser.add_argument("--init-checkpoint", type=str, default=None)
     parser.add_argument("--context-checkpoint", type=str, default=None)
     parser.add_argument("--skip-context-pretrain", action="store_true")
@@ -48,6 +52,7 @@ def parse_args():
     parser.add_argument("--context-pretrain-noise", type=float, default=0.0)
     parser.add_argument("--context-log-interval", type=int, default=100)
     parser.add_argument("--save-context-checkpoint", type=str, default=None)
+    parser.add_argument("--save-full-checkpoint", type=str, default=None)
     parser.add_argument("--teacher-forcing-start", type=float, default=1.0)
     parser.add_argument("--teacher-forcing-end", type=float, default=0.0)
     parser.add_argument("--device", type=str, default="cuda")
@@ -59,6 +64,8 @@ def parse_args():
 
 def main():
     args = parse_args()
+    if args.use_fast_weights and not args.fast_per_task:
+        args.fast_per_task = True
     device = torch.device(args.device if torch.cuda.is_available() else "cpu")
     task1_loader, task2_loader = get_split_mnist(
         data_dir=args.data_dir,
@@ -74,6 +81,10 @@ def main():
         prompt_dim=args.prompt_dim,
         num_tasks=2,
         context_hidden_dim=args.context_hidden_dim,
+        use_fast_weights=args.use_fast_weights,
+        fast_lr=args.fast_lr,
+        fast_decay=args.fast_decay,
+        per_task_fast_weights=args.fast_per_task,
     ).to(device)
 
     if args.context_checkpoint:
@@ -200,6 +211,11 @@ def main():
     with (save_dir / "metrics.json").open("w") as f:
         json.dump(report, f, indent=2)
     print(f"Artifacts stored in {save_dir.resolve()}")
+    if args.save_full_checkpoint:
+        ckpt_path = Path(args.save_full_checkpoint)
+        ckpt_path.parent.mkdir(parents=True, exist_ok=True)
+        torch.save(model.state_dict(), ckpt_path)
+        print(f"Saved full Stage-2 checkpoint to {ckpt_path}")
 
 
 def print_metrics(prefix, metrics):
@@ -212,8 +228,12 @@ def run_context_probe(model, task1_loader, task2_loader, device, prime_steps):
     model.eval()
     with torch.no_grad():
         sample = next(iter(task1_loader))[0][:1].to(device)
-        logits_t1_ctx, ctx_pred_t1 = _prime_and_run(model, task1_loader, sample, device, prime_steps)
-        logits_t2_ctx, ctx_pred_t2 = _prime_and_run(model, task2_loader, sample, device, prime_steps)
+        logits_t1_ctx, ctx_pred_t1 = _prime_and_run(
+            model, task1_loader, sample, device, prime_steps, task_id=0
+        )
+        logits_t2_ctx, ctx_pred_t2 = _prime_and_run(
+            model, task2_loader, sample, device, prime_steps, task_id=1
+        )
         diff = (logits_t1_ctx - logits_t2_ctx).abs().mean().item()
         print(
             "[Context probe] Same Task-1 sample after priming with Task 1 vs Task 2 -> "
@@ -221,7 +241,7 @@ def run_context_probe(model, task1_loader, task2_loader, device, prime_steps):
         )
 
 
-def _prime_and_run(model, loader, sample, device, steps):
+def _prime_and_run(model, loader, sample, device, steps, task_id):
     iterator = iter(loader)
     model.reset_context_state()
     for _ in range(steps):
@@ -231,10 +251,12 @@ def _prime_and_run(model, loader, sample, device, steps):
             iterator = iter(loader)
             x, _ = next(iterator)
         x = x.to(device)
+        model.reset_fast_weights(task_id)
         prompt, _ = model.infer_prompt(x, update_state=True)
-        model(x, prompt, noise_std=0.0)
+        model(x, prompt, task_id=task_id, noise_std=0.0)
     prompt_sample, _ = model.infer_prompt(sample, update_state=True)
-    logits, ctx_logits, _ = model(sample, prompt_sample, noise_std=0.0)
+    model.reset_fast_weights(task_id)
+    logits, ctx_logits, _ = model(sample, prompt_sample, task_id=task_id, noise_std=0.0)
     ctx_pred = ctx_logits.argmax(dim=-1).item()
     return logits, ctx_pred
 
@@ -248,11 +270,14 @@ def log_prompt_diagnostics(model, loader, device, task_id: int, label: str):
     with torch.no_grad():
         for x, _ in loader:
             x = x.to(device)
+            model.reset_fast_weights(task_id)
             teacher_prompt = model.get_prompt(task_id=task_id, batch_size=x.size(0), device=device)
             inferred_prompt, _ = model.infer_prompt(x, update_state=True)
             dist = (inferred_prompt - teacher_prompt).norm(dim=1).cpu()
             distances.append(dist)
-            _, ctx_logits, _ = model(x, inferred_prompt, noise_std=0.0)
+            _, ctx_logits, _ = model(
+                x, inferred_prompt, task_id=task_id, noise_std=0.0
+            )
             preds = ctx_logits.argmax(dim=-1).cpu()
             for pred in preds:
                 confusion[task_id, pred.item()] += 1

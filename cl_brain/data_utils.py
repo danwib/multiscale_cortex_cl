@@ -42,6 +42,30 @@ def get_split_mnist(
     return task1_loader, task2_loader
 
 
+class ParityMNIST(Dataset):
+    def __init__(self, root: str, train: bool, transform=None):
+        self.base = datasets.MNIST(root=root, train=train, download=True, transform=transform)
+        self.data = self.base.data
+        self.targets = (self.base.targets % 2).long()
+
+    def __len__(self) -> int:
+        return len(self.base)
+
+    def __getitem__(self, idx):
+        img, _ = self.base[idx]
+        return img, self.targets[idx]
+
+
+def get_task3_parity_dataset(data_dir: str, train: bool = True):
+    transform = transforms.Compose(
+        [
+            transforms.ToTensor(),
+            transforms.Normalize((0.1307,), (0.3081,)),
+        ]
+    )
+    return ParityMNIST(root=data_dir, train=train, transform=transform)
+
+
 @dataclass
 class TaskBuffer:
     data: torch.Tensor

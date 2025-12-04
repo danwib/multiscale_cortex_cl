@@ -37,10 +37,12 @@ def compute_spike_rate_importance(
     with torch.no_grad():
         for batch_x, _ in data_loader:
             batch_x = batch_x.to(device)
+            model.reset_fast_weights(task_id)
             prompt = model.get_prompt(task_id=task_id, batch_size=batch_x.size(0), device=device)
             _, _, spike_history = model(
                 batch_x,
                 prompt,
+                task_id=task_id,
                 return_spike_history=True,
                 noise_std=0.0,
             )

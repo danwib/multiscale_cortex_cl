@@ -84,6 +84,12 @@ class SNNClassifier(nn.Module):
         num_tasks: int = 2,
         prompt_dim: int = 32,
         context_hidden_dim: int = 128,
+        use_fast_weights: bool = False,
+        fast_lr: float = 0.05,
+        fast_decay: float = 0.2,
+        fast_alpha: float = 1.0,
+        fast_task_ids: Optional[Sequence[int]] = None,
+        per_task_fast_weights: bool = False,
     ):
         super().__init__()
         if not hidden_sizes:
@@ -91,11 +97,13 @@ class SNNClassifier(nn.Module):
 
         self.input_size = input_size
         self.hidden_sizes = list(hidden_sizes)
-        self.output_size = output_size
+        self._output_size = output_size
         self.time_steps = time_steps
         self.num_tasks = num_tasks
         self.prompt_dim = prompt_dim
         self.context_hidden_dim = context_hidden_dim
+        self.use_fast_weights = use_fast_weights
+        self.fast_task_ids = list(fast_task_ids) if fast_task_ids is not None else None
         self.hidden_layers = nn.ModuleList()
         self.context_projections = nn.ModuleList()
         prev_size = input_size
@@ -109,7 +117,17 @@ class SNNClassifier(nn.Module):
             )
             self.context_projections.append(nn.Linear(prompt_dim, hidden_size))
             prev_size = hidden_size
-        self.readout = nn.Linear(prev_size, output_size)
+        self.readout = FastReadout(
+            in_features=prev_size,
+            out_features=output_size,
+            use_fast_weights=use_fast_weights,
+            fast_lr=fast_lr,
+            fast_decay=fast_decay,
+            fast_alpha=fast_alpha,
+            per_task_fast_weights=per_task_fast_weights,
+            num_tasks=num_tasks,
+            fast_task_ids=self.fast_task_ids,
+        )
         self.context_head = nn.Linear(prev_size, num_tasks)
         self.task_embedding = nn.Embedding(num_tasks, prompt_dim)
         for param in self.task_embedding.parameters():
@@ -121,11 +139,17 @@ class SNNClassifier(nn.Module):
             prompt_dim=prompt_dim,
         )
         self._context_hidden: Optional[Tensor] = None
+        self._last_readout_input: Optional[Tensor] = None
+
+    @property
+    def output_size(self) -> int:
+        return self._output_size
 
     def forward(
         self,
         x: Tensor,
         prompt: Tensor,
+        task_id: Optional[int] = None,
         return_spike_history: bool = False,
         noise_std: float = 0.0,
     ) -> Tuple[Tensor, Tensor, Optional[List[Tensor]]]:
@@ -163,11 +187,14 @@ class SNNClassifier(nn.Module):
                     spike_acc[idx] += spike
                 if idx == len(self.hidden_layers) - 1:
                     last_layer_acc += spike
-            logits_acc += self.readout(hidden)
+            logits_acc += self.readout.slow_forward(hidden)
 
         logits = logits_acc / self.time_steps
         context_features = last_layer_acc / self.time_steps
         task_logits = self.context_head(context_features)
+        fast_logits = self.readout.fast_forward(context_features.detach(), task_id)
+        logits = logits + fast_logits
+        self._last_readout_input = context_features.detach()
         return logits, task_logits, spike_acc
 
     def get_hidden_layers(self) -> List[LIFLayer]:
@@ -242,6 +269,43 @@ class SNNClassifier(nn.Module):
     def reset_context_state(self) -> None:
         self._context_hidden = None
 
+    def reset_fast_weights(self, task_id: Optional[int] = None) -> None:
+        self.readout.reset_fast_weights(self._resolve_task_id(task_id))
+
+    def fast_hebbian_update(
+        self,
+        labels: Optional[Tensor],
+        task_id: Optional[int] = None,
+        representation: Optional[Tensor] = None,
+    ) -> None:
+        if not self.readout.use_fast_weights:
+            return
+        if labels is None:
+            return
+        if representation is None:
+            representation = self._last_readout_input
+        if representation is None:
+            return
+        task_idx = self._resolve_task_id(task_id)
+        with torch.no_grad():
+            targets = torch.zeros(
+                labels.size(0), self.output_size, device=labels.device, dtype=representation.dtype
+            )
+            targets.scatter_(1, labels.unsqueeze(1), 1.0)
+        self.readout.hebbian_update(representation.detach(), targets, task_idx)
+
+    def get_readout_representation(self) -> Optional[Tensor]:
+        return self._last_readout_input
+
+    def _resolve_task_id(self, task_id: Optional[Union[int, Tensor]]) -> Optional[int]:
+        if task_id is None:
+            return None
+        if isinstance(task_id, Tensor):
+            if task_id.numel() == 1:
+                return int(task_id.item())
+            raise ValueError("Task id tensor must be scalar.")
+        return int(task_id)
+
     def backbone_parameters(self):
         for layer in self.hidden_layers:
             for param in layer.linear.parameters():
@@ -282,3 +346,85 @@ class ContextRNN(nn.Module):
         new_hidden = self.gru_cell(ctx_input, hidden_state)
         prompt = self.to_prompt(new_hidden)
         return prompt, new_hidden
+
+
+class FastReadout(nn.Module):
+    """Readout with optional Hebbian fast weights."""
+
+    def __init__(
+        self,
+        in_features: int,
+        out_features: int,
+        use_fast_weights: bool = False,
+        fast_lr: float = 0.1,
+        fast_decay: float = 0.0,
+        fast_alpha: float = 1.0,
+        per_task_fast_weights: bool = False,
+        num_tasks: int = 1,
+        fast_task_ids: Optional[Sequence[int]] = None,
+    ):
+        super().__init__()
+        self.in_features = in_features
+        self.out_features = out_features
+        self.linear = nn.Linear(in_features, out_features)
+        self.use_fast_weights = use_fast_weights
+        self.fast_lr = fast_lr
+        self.fast_decay = fast_decay
+        self.fast_alpha = fast_alpha
+        self.per_task_fast_weights = per_task_fast_weights
+        self.fast_task_ids = list(fast_task_ids) if fast_task_ids is not None else None
+        slots = (
+            len(self.fast_task_ids)
+            if self.fast_task_ids is not None
+            else (num_tasks if per_task_fast_weights else 1)
+        )
+        self.register_buffer(
+            "fast_weights",
+            torch.zeros(slots, out_features, in_features),
+        )
+
+    def slow_forward(self, x: Tensor) -> Tensor:
+        return self.linear(x)
+
+    def fast_forward(self, x: Tensor, task_id: Optional[int]) -> Tensor:
+        if not self.use_fast_weights:
+            return torch.zeros(x.size(0), self.out_features, device=x.device, dtype=x.dtype)
+        slot = self._get_fast_weight_view(task_id)
+        if slot is None:
+            return torch.zeros(x.size(0), self.out_features, device=x.device, dtype=x.dtype)
+        return self.fast_alpha * torch.matmul(x, slot.transpose(0, 1))
+
+    def reset_fast_weights(self, task_id: Optional[int]) -> None:
+        if not self.use_fast_weights:
+            return
+        with torch.no_grad():
+            slot = self._get_fast_weight_view(task_id)
+            if slot is None:
+                if self.fast_task_ids is None:
+                    self.fast_weights.zero_()
+                return
+            slot.zero_()
+
+    def hebbian_update(self, rep: Tensor, targets: Tensor, task_id: Optional[int]) -> None:
+        if not self.use_fast_weights:
+            return
+        rep = rep.unsqueeze(0) if rep.dim() == 1 else rep
+        targets = targets.unsqueeze(0) if targets.dim() == 1 else targets
+        with torch.no_grad():
+            slot = self._get_fast_weight_view(task_id)
+            if slot is None:
+                return
+            slot.mul_(1.0 - self.fast_decay)
+            delta = self.fast_lr * targets.t().mm(rep)
+            slot.add_(delta)
+
+    def _get_fast_weight_view(self, task_id: Optional[int]) -> Optional[Tensor]:
+        if self.fast_task_ids is not None:
+            if task_id is None or task_id not in self.fast_task_ids:
+                return None
+            idx = self.fast_task_ids.index(task_id)
+            return self.fast_weights[idx]
+        if self.per_task_fast_weights and task_id is not None:
+            idx = max(0, min(self.fast_weights.shape[0] - 1, task_id))
+            return self.fast_weights[idx]
+        return self.fast_weights[0]

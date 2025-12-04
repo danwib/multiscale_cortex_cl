@@ -6,9 +6,11 @@ This repository tracks the staged build-out of a cortex/hippocampus-inspired con
 
 - `cl_brain/models/snn.py`: reusable prompt-conditioned SNN backbone with LIF layers, surrogate gradients, prompt embeddings, a context head, and a GRU-based context RNN that emits inferred prompts.
 - `cl_brain/data_utils.py`: SplitMNIST loaders and rehearsal buffer helpers.
-- `cl_brain/training.py`: Trainers/evaluators that support prompt matching losses, scheduled teacher forcing, buffer rehearsal, and gradient gating.
+- `cl_brain/training.py`: Trainers/evaluators that support prompt matching losses, scheduled teacher forcing, buffer rehearsal, gradient gating, and Hebbian fast-weight updates.
 - `cl_brain/utils.py`: neuron importance and gradient-gating helpers (global + per-neuron).
-- `run_stage2.py`: handles both context pretraining (offline slow phase) and continual learning (teacher-forced online phase), then reports teacher/self metrics plus context diagnostics.
+- `run_stage2.py`: handles both context pretraining (offline slow phase) and continual learning (teacher-forced online phase), optional fast scratchpad (Hebbian readout) plus teacher/self prompt diagnostics.
+- `stage3_fast_weights_experiment.py`: convenience script that runs baseline vs. fast-scratchpad experiments, prints the standard diagnostics, and performs fast-weight adaptation probes.
+- `stage3_task3_scratchpad_experiment.py`: Stage-3b experiment that freezes the slow cortex and evaluates scratchpad-only Task-3 adaptation on MNIST parity episodes.
 
 ## Usage
 
@@ -18,13 +20,30 @@ python run_stage2.py \
   --context-pretrain-epochs 5 \
   --save-context-checkpoint artifacts/stage2_context_pretrained.pt \
   --epochs-task1 5 --epochs-task2 5 \
-  --lambda-ctx 0.5 --lambda-z 1.0
+  --lambda-ctx 0.5 --lambda-z 1.0 \
+  --use-fast-weights --fast-lr 0.05 --fast-decay 0.2
+
+# Optional: baseline vs. fast scratchpad comparison with extra probes
+python stage3_fast_weights_experiment.py \
+  --init-checkpoint artifacts/stage1_model.pt \
+  --context-pretrain-epochs 5 \
+  --epochs-task1 5 --epochs-task2 5 \
+  --lambda-ctx 0.5 --lambda-z 1.0 \
+  --run-baseline \
+  --fast-lr-grid 0.01,0.02 \
+  --fast-decay-grid 0.2,0.5
+
+# Stage-3b Task-3 scratchpad episodes (slow cortex frozen)
+python stage3_task3_scratchpad_experiment.py \
+  --stage2-checkpoint artifacts/stage2_context_pretrained.pt \
+  --support-size 32 --query-size 128 --num-episodes 50 \
+  --fast-lr 0.01 --fast-decay 0.1 --fast-alpha 0.5 --run-baseline
 ```
 
 The script now runs two phases in one go:
 
 1. **Offline context pretraining (slow phase)** – freezes the spiking backbone, trains the GRU/head against fixed task embeddings using both tasks, and optionally saves the stabilized context checkpoint. This mirrors a sleep-like consolidation step so z-mappings don’t drift during CL.
-2. **Continual learning with teacher-forced prompts (online phase)** – reloads the frozen context stack, trains only the backbone with the usual distillation + gating losses, and prints diagnostics comparing teacher vs self prompts.
+2. **Continual learning with teacher-forced prompts (online phase)** – reloads the frozen context stack, trains only the backbone with the usual distillation + gating losses, optionally enables the Hebbian scratchpad on the readout, and prints diagnostics comparing teacher vs self prompts.
 
 Artifacts (model checkpoint + JSON metrics) are stored in `./artifacts` by default. Use `--help` on the script for the full list of tunable hyperparameters, including prompt dimension, context loss/match weights, gating strengths, teacher-forcing schedule, and buffer sizes.
 
