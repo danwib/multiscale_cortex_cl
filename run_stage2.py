@@ -9,10 +9,12 @@ from cl_brain.models.snn import SNNClassifier
 from cl_brain.training import (
     StabilityConfig,
     TaskConfig,
+    ContextPretrainConfig,
     evaluate,
     snapshot_teacher,
     train_task,
     train_task2_with_stability,
+    train_context_module,
 )
 from cl_brain.utils import GateHyperParams, build_neuron_gates, compute_spike_rate_importance
 
@@ -36,6 +38,16 @@ def parse_args():
     parser.add_argument("--gate-gamma", type=float, default=3.0)
     parser.add_argument("--prompt-dim", type=int, default=64)
     parser.add_argument("--context-hidden-dim", type=int, default=256)
+    parser.add_argument("--init-checkpoint", type=str, default=None)
+    parser.add_argument("--context-checkpoint", type=str, default=None)
+    parser.add_argument("--skip-context-pretrain", action="store_true")
+    parser.add_argument("--context-pretrain-epochs", type=int, default=5)
+    parser.add_argument("--context-pretrain-lr", type=float, default=1e-3)
+    parser.add_argument("--context-pretrain-lambda-ctx", type=float, default=0.5)
+    parser.add_argument("--context-pretrain-lambda-z", type=float, default=1.0)
+    parser.add_argument("--context-pretrain-noise", type=float, default=0.0)
+    parser.add_argument("--context-log-interval", type=int, default=100)
+    parser.add_argument("--save-context-checkpoint", type=str, default=None)
     parser.add_argument("--teacher-forcing-start", type=float, default=1.0)
     parser.add_argument("--teacher-forcing-end", type=float, default=0.0)
     parser.add_argument("--device", type=str, default="cuda")
@@ -64,7 +76,39 @@ def main():
         context_hidden_dim=args.context_hidden_dim,
     ).to(device)
 
-    optimizer = torch.optim.Adam(model.parameters(), lr=args.lr)
+    if args.context_checkpoint:
+        state_dict = torch.load(args.context_checkpoint, map_location=device)
+        model.load_state_dict(state_dict, strict=False)
+    elif args.init_checkpoint:
+        state_dict = torch.load(args.init_checkpoint, map_location=device)
+        missing, unexpected = model.load_state_dict(state_dict, strict=False)
+        if missing:
+            print(f"Warning: missing keys when loading init checkpoint: {missing}")
+        if unexpected:
+            print(f"Warning: unexpected keys when loading init checkpoint: {unexpected}")
+
+    if not args.skip_context_pretrain and args.context_pretrain_epochs > 0:
+        print("Running offline context pretraining phase...")
+        model.set_backbone_trainable(False)
+        model.set_context_trainable(True)
+        pre_config = ContextPretrainConfig(
+            epochs=args.context_pretrain_epochs,
+            noise_std=args.context_pretrain_noise,
+            lambda_ctx=args.context_pretrain_lambda_ctx,
+            lambda_z=args.context_pretrain_lambda_z,
+            lr=args.context_pretrain_lr,
+            log_interval=args.context_log_interval,
+        )
+        train_context_module(model, task1_loader, task2_loader, device, pre_config)
+        if args.save_context_checkpoint:
+            ckpt_path = Path(args.save_context_checkpoint)
+            ckpt_path.parent.mkdir(parents=True, exist_ok=True)
+            torch.save(model.state_dict(), ckpt_path)
+            print(f"Saved context-pretrained checkpoint to {ckpt_path}")
+
+    model.set_context_trainable(False)
+    model.set_backbone_trainable(True)
+    optimizer = torch.optim.Adam(model.backbone_parameters(), lr=args.lr)
 
     task1_config = TaskConfig(
         epochs=args.epochs_task1,
@@ -72,8 +116,9 @@ def main():
         log_interval=args.log_interval,
         lambda_ctx=args.lambda_ctx,
         lambda_z=args.lambda_z,
-        teacher_forcing_start=args.teacher_forcing_start,
-        teacher_forcing_end=args.teacher_forcing_end,
+        teacher_forcing_start=1.0,
+        teacher_forcing_end=1.0,
+        use_teacher_prompts_only=True,
     )
     print("Training Task 1 with teacher-forced prompts...")
     train_task(model, task1_loader, device, optimizer, task1_config, task_id=0)
@@ -99,15 +144,16 @@ def main():
     neuron_gates = build_neuron_gates(importances, gate_hparams)
 
     teacher = snapshot_teacher(model).to(device)
-    optimizer = torch.optim.Adam(model.parameters(), lr=args.lr)
+    optimizer = torch.optim.Adam(model.backbone_parameters(), lr=args.lr)
     task2_config = TaskConfig(
         epochs=args.epochs_task2,
         noise_std=args.noise_std,
         log_interval=args.log_interval,
         lambda_ctx=args.lambda_ctx,
         lambda_z=args.lambda_z,
-        teacher_forcing_start=args.teacher_forcing_start,
-        teacher_forcing_end=args.teacher_forcing_end,
+        teacher_forcing_start=1.0,
+        teacher_forcing_end=1.0,
+        use_teacher_prompts_only=True,
     )
     stability = StabilityConfig(
         lambda_distill=args.lambda_distill,

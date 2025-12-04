@@ -8,13 +8,23 @@ This repository tracks the staged build-out of a cortex/hippocampus-inspired con
 - `cl_brain/data_utils.py`: SplitMNIST loaders and rehearsal buffer helpers.
 - `cl_brain/training.py`: Trainers/evaluators that support prompt matching losses, scheduled teacher forcing, buffer rehearsal, and gradient gating.
 - `cl_brain/utils.py`: neuron importance and gradient-gating helpers (global + per-neuron).
-- `run_stage2.py`: runnable script configuring and executing the Stage-2 pipeline end-to-end, including teacher-forcing schedules, self-prompted evaluation, and context probes.
+- `run_stage2.py`: handles both context pretraining (offline slow phase) and continual learning (teacher-forced online phase), then reports teacher/self metrics plus context diagnostics.
 
 ## Usage
 
 ```bash
-python run_stage2.py --data-dir ./data --epochs-task1 5 --epochs-task2 5 --lambda-ctx 0.5 --lambda-z 1.0
+python run_stage2.py \
+  --init-checkpoint artifacts/stage1_model.pt \
+  --context-pretrain-epochs 5 \
+  --save-context-checkpoint artifacts/stage2_context_pretrained.pt \
+  --epochs-task1 5 --epochs-task2 5 \
+  --lambda-ctx 0.5 --lambda-z 1.0
 ```
+
+The script now runs two phases in one go:
+
+1. **Offline context pretraining (slow phase)** – freezes the spiking backbone, trains the GRU/head against fixed task embeddings using both tasks, and optionally saves the stabilized context checkpoint. This mirrors a sleep-like consolidation step so z-mappings don’t drift during CL.
+2. **Continual learning with teacher-forced prompts (online phase)** – reloads the frozen context stack, trains only the backbone with the usual distillation + gating losses, and prints diagnostics comparing teacher vs self prompts.
 
 Artifacts (model checkpoint + JSON metrics) are stored in `./artifacts` by default. Use `--help` on the script for the full list of tunable hyperparameters, including prompt dimension, context loss/match weights, gating strengths, teacher-forcing schedule, and buffer sizes.
 

@@ -242,6 +242,26 @@ class SNNClassifier(nn.Module):
     def reset_context_state(self) -> None:
         self._context_hidden = None
 
+    def backbone_parameters(self):
+        for layer in self.hidden_layers:
+            for param in layer.linear.parameters():
+                yield param
+        for param in self.readout.parameters():
+            yield param
+
+    def context_parameters(self):
+        for module in [self.context_input, self.context_rnn, self.context_head]:
+            for param in module.parameters():
+                yield param
+
+    def set_backbone_trainable(self, trainable: bool) -> None:
+        for param in self.backbone_parameters():
+            param.requires_grad_(trainable)
+
+    def set_context_trainable(self, trainable: bool) -> None:
+        for param in self.context_parameters():
+            param.requires_grad_(trainable)
+
 class ContextRNN(nn.Module):
     """GRU-based context encoder that emits prompt vectors."""
 

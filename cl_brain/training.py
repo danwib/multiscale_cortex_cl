@@ -4,6 +4,8 @@ from copy import deepcopy
 from dataclasses import dataclass
 from typing import Dict, List, Tuple
 
+from itertools import zip_longest
+
 import random
 
 import torch
@@ -24,6 +26,7 @@ class TaskConfig:
     lambda_z: float = 0.1
     teacher_forcing_start: float = 1.0
     teacher_forcing_end: float = 0.0
+    use_teacher_prompts_only: bool = False
 
 
 @dataclass
@@ -31,6 +34,16 @@ class StabilityConfig:
     lambda_distill: float = 1.0
     buffer_batch_size: int = 128
     gate_hparams: GateHyperParams = GateHyperParams()
+
+
+@dataclass
+class ContextPretrainConfig:
+    epochs: int = 5
+    noise_std: float = 0.0
+    lambda_ctx: float = 0.5
+    lambda_z: float = 1.0
+    lr: float = 1e-3
+    log_interval: int = 100
 
 
 def accuracy_from_logits(logits, targets):
@@ -61,8 +74,13 @@ def train_task(
                 task_id=task_id, batch_size=batch_x.size(0), device=device
             )
             inferred_prompt, _ = model.infer_prompt(batch_x, update_state=True)
-            use_teacher_prompt = random.random() < tf_prob
-            prompt = teacher_prompt if use_teacher_prompt else inferred_prompt
+            used_teacher_prompt = True
+            if config.use_teacher_prompts_only:
+                prompt = teacher_prompt
+            else:
+                use_teacher_prompt = random.random() < tf_prob
+                prompt = teacher_prompt if use_teacher_prompt else inferred_prompt
+                used_teacher_prompt = use_teacher_prompt
 
             logits, task_logits, _ = model(batch_x, prompt, noise_std=config.noise_std)
             loss_class = criterion(logits, batch_y)
@@ -87,7 +105,7 @@ def train_task(
                         "acc": acc,
                         "ctx_acc": ctx_acc,
                         "teacher_prompt_prob": tf_prob,
-                        "used_teacher_prompt": use_teacher_prompt,
+                        "used_teacher_prompt": used_teacher_prompt,
                     }
                 )
     return stats
@@ -250,3 +268,65 @@ def _teacher_forcing_prob(config: TaskConfig, epoch_idx: int, total_epochs: int)
     return config.teacher_forcing_start + frac * (
         config.teacher_forcing_end - config.teacher_forcing_start
     )
+
+
+def train_context_module(
+    model: SNNClassifier,
+    task1_loader,
+    task2_loader,
+    device: torch.device,
+    config: ContextPretrainConfig,
+) -> List[Dict[str, float]]:
+    model.train()
+    model.reset_context_state()
+    stats = []
+    optimizer = torch.optim.Adam(model.context_parameters(), lr=config.lr)
+    criterion = nn.CrossEntropyLoss()
+    for epoch in range(config.epochs):
+        model.reset_context_state()
+        for batch_idx, (batch_x, task_id) in enumerate(
+            _mixed_task_batches(task1_loader, task2_loader)
+        ):
+            batch_x = batch_x.to(device)
+            task_labels = torch.full(
+                (batch_x.size(0),), task_id, dtype=torch.long, device=device
+            )
+            teacher_prompt = model.get_prompt(task_id=task_id, batch_size=batch_x.size(0), device=device)
+            zero_hidden = batch_x.new_zeros(batch_x.size(0), model.context_hidden_dim)
+            inferred_prompt, _ = model.infer_prompt(
+                batch_x, update_state=False, hidden_state=zero_hidden
+            )
+            logits, task_logits, _ = model(batch_x, teacher_prompt, noise_std=config.noise_std)
+            ctx_loss = criterion(task_logits, task_labels)
+            z_loss = F.mse_loss(inferred_prompt, teacher_prompt)
+            loss = config.lambda_ctx * ctx_loss + config.lambda_z * z_loss
+            optimizer.zero_grad()
+            loss.backward()
+            optimizer.step()
+            if (batch_idx + 1) % config.log_interval == 0:
+                stats.append(
+                    {
+                        "epoch": epoch + 1,
+                        "step": batch_idx + 1,
+                        "ctx_loss": ctx_loss.item(),
+                        "z_loss": z_loss.item(),
+                        "task_id": task_id,
+                    }
+                )
+    return stats
+
+
+def _mixed_task_batches(task1_loader, task2_loader):
+    it1 = iter(task1_loader)
+    it2 = iter(task2_loader)
+    while True:
+        batch1 = next(it1, None)
+        batch2 = next(it2, None)
+        if batch1 is None and batch2 is None:
+            break
+        if batch1 is not None:
+            x1, _ = batch1
+            yield x1, 0
+        if batch2 is not None:
+            x2, _ = batch2
+            yield x2, 1
