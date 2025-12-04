@@ -1,31 +1,59 @@
-# CL_Brain Stage-2 Self-Prompted Baseline
+# CL_Brain – Brain-Inspired Continual Learning Stages
 
-This repository tracks the staged build-out of a cortex/hippocampus-inspired continual learning system. Stage 0 introduced a clean SNN + rehearsal baseline. Stage 1 added externally supplied prompts and a context head. Stage 2 (current) equips the cortex with a context RNN that infers prompts on the fly, gradually phasing out explicit task IDs.
+This repository tracks the staged development of a cortex/hippocampus-inspired continual learning system. Each stage isolates a capability: baseline CL (Stage 0), context prompts (Stages 1–2), scratchpad fast weights (Stage 3), and behaviour/sleep scheduling (Stage 4). Future stages will introduce hippocampal replay, but the current codebase focuses on the cortical module `C`.
 
-## Structure
+## Repository Structure
 
-- `cl_brain/models/snn.py`: reusable prompt-conditioned SNN backbone with LIF layers, surrogate gradients, prompt embeddings, a context head, and a GRU-based context RNN that emits inferred prompts.
-- `cl_brain/data_utils.py`: SplitMNIST loaders and rehearsal buffer helpers.
-- `cl_brain/training.py`: Trainers/evaluators that support prompt matching losses, scheduled teacher forcing, buffer rehearsal, gradient gating, and Hebbian fast-weight updates.
-- `cl_brain/utils.py`: neuron importance and gradient-gating helpers (global + per-neuron).
-- `run_stage2.py`: handles both context pretraining (offline slow phase) and continual learning (teacher-forced online phase), optional fast scratchpad (Hebbian readout) plus teacher/self prompt diagnostics.
-- `stage3_fast_weights_experiment.py`: convenience script that runs baseline vs. fast-scratchpad experiments, prints the standard diagnostics, and performs fast-weight adaptation probes.
+- `cl_brain/models/snn.py`: C_slow backbone (LIF SNN + readout) with prompt conditioning, frozen context stack, and optional fast Hebbian readout for Task 2.
+- `cl_brain/data_utils.py`: SplitMNIST loaders, parity Task‑3 dataset, simple replay buffers.
+- `cl_brain/training.py`: Stage‑2/3 training utilities (context pretraining, CL losses with gates, evaluation helpers).
+- `cl_brain/utils.py`: gradient gating, importance estimation, metric helpers.
+- `docs/stage4b_report.md`: narrative of the Stage 4 behaviour/sleep improvements.
+- Entry scripts:
+  - `run_stage2.py`: Stage‑2 pipeline (context pretrain + CL) with optional fast-readout diagnostics.
+  - `stage3_fast_weights_experiment.py`: baseline vs. fast scratchpad sweep on Task 2 (SplitMNIST digits), logging fast probe and diagnostics.
+  - `stage3_task3_scratchpad_experiment.py`: Stage‑3b Task 3 episodes (parity MNIST) showing scratchpad adaptation while C_slow is frozen.
+  - `stage4_behavior_sleep_experiment.py`: Stage‑4b behaviour/sleep schedule with multi-task replay and fast weights disabled during sleep.
 - `stage3_task3_scratchpad_experiment.py`: Stage-3b experiment that freezes the slow cortex and evaluates scratchpad-only Task-3 adaptation on MNIST parity episodes.
-- `stage4_behavior_sleep_experiment.py`: Stage-4 behaviour/sleep schedule using replay buffers (C-only), alternating between behaviour (scratchpad for Task 3, no slow updates) and sleep (multi-task replay with fast weights disabled) while tracking zero-shot accuracy (see `docs/stage4b_report.md`).
-- `stage3_task3_scratchpad_experiment.py`: Stage-3b experiment that freezes the slow cortex and evaluates scratchpad-only Task-3 adaptation on MNIST parity episodes.
 
-## Usage
+## Stages & Experiments
+
+### Stage 0 – SplitMNIST baseline
+- Train Tasks 0 & 1 sequentially with rehearsal buffers and distillation.
+- Entry point: `run_stage2.py` with `--context-pretrain-epochs 0 --use-fast-weights False`.
+
+### Stage 1–2 – Context prompts
+- Offline “sleep” phase trains context GRU/head against fixed task embeddings, then freezes the stack.
+- Online CL uses teacher prompts only (no fast weights) with distillation + gating.
+- Entry point: `run_stage2.py` (context pretrain + CL run).
+
+### Stage 3 – Scratchpad for Task 2
+- Task 2 is parity MNIST: zero-shot ≈ 0.16; scratchpad episodes jump to ≈ 0.5 after Hebbian updates.
+- Slow cortex stays frozen.
+- Experiments:
+  - `stage3_fast_weights_experiment.py` – baseline vs scratchpad on SplitMNIST Task 2.
+  - `stage3_task3_scratchpad_experiment.py` – Task 3 parity episodes with C_slow frozen.
+
+### Stage 4 – Behaviour vs Sleep (C-only)
+- Behaviour phase: C_slow frozen, Task 2 handled via scratchpad, replay buffers populated for all tasks.
+- Sleep phase: C_slow updates from buffers (Tasks 0/1/2) with fast weights disabled, multi-task loss weights configurable.
+- Zero-shot eval after each cycle to track consolidation.
+- Entry point: `stage4_behavior_sleep_experiment.py` (details in `docs/stage4b_report.md`).
+
+## Example Commands
 
 ```bash
+# Stage 2: context pretrain + CL (Tasks 0/1)
 python run_stage2.py \
   --init-checkpoint artifacts/stage1_model.pt \
   --context-pretrain-epochs 5 \
   --save-context-checkpoint artifacts/stage2_context_pretrained.pt \
+  --save-full-checkpoint artifacts/stage2_full.pt \
   --epochs-task1 5 --epochs-task2 5 \
   --lambda-ctx 0.5 --lambda-z 1.0 \
   --use-fast-weights --fast-lr 0.05 --fast-decay 0.2
 
-# Optional: baseline vs. fast scratchpad comparison with extra probes
+# Stage 3 sweep: baseline vs scratchpad on SplitMNIST Task 2
 python stage3_fast_weights_experiment.py \
   --init-checkpoint artifacts/stage1_model.pt \
   --context-pretrain-epochs 5 \
@@ -35,13 +63,13 @@ python stage3_fast_weights_experiment.py \
   --fast-lr-grid 0.01,0.02 \
   --fast-decay-grid 0.2,0.5
 
-# Stage-3b Task-3 scratchpad episodes (slow cortex frozen)
+# Stage 3b Task-3 scratchpad episode (parity MNIST)
 python stage3_task3_scratchpad_experiment.py \
-  --stage2-checkpoint artifacts/stage2_context_pretrained.pt \
+  --stage2-checkpoint artifacts/stage2_full.pt \
   --support-size 32 --query-size 128 --num-episodes 50 \
   --fast-lr 0.01 --fast-decay 0.1 --fast-alpha 0.5 --run-baseline
 
-# Stage-4 behaviour/sleep cycles (buffers instead of hippocampus)
+# Stage 4b behaviour/sleep cycles (buffers instead of hippocampus)
 python stage4_behavior_sleep_experiment.py \
   --stage2-checkpoint artifacts/stage2_full.pt \
   --num-cycles 5 --behaviour-steps 50 --sleep-steps 100 \
@@ -51,16 +79,4 @@ python stage4_behavior_sleep_experiment.py \
   --metrics-file stage4_metrics.json
 ```
 
-The script now runs two phases in one go:
-
-1. **Offline context pretraining (slow phase)** – freezes the spiking backbone, trains the GRU/head against fixed task embeddings using both tasks, and optionally saves the stabilized context checkpoint. This mirrors a sleep-like consolidation step so z-mappings don’t drift during CL.
-2. **Continual learning with teacher-forced prompts (online phase)** – reloads the frozen context stack, trains only the backbone with the usual distillation + gating losses, optionally enables the Hebbian scratchpad on the readout, and prints diagnostics comparing teacher vs self prompts.
-
-Artifacts (model checkpoint + JSON metrics) are stored in `./artifacts` by default. Use `--help` on the script for the full list of tunable hyperparameters, including prompt dimension, context loss/match weights, gating strengths, teacher-forcing schedule, and buffer sizes.
-
-The script prints:
-
-1. Task-specific accuracy and context-head accuracy after each phase for both teacher-supplied and self-inferred prompts.
-2. A "context probe" that primes the context RNN with Task-1 vs Task-2 streams and shows the same image leading to different logits purely from inferred prompts.
-
-To emulate Stage-1 behaviour, run with `--lambda-z 0` and keep `--teacher-forcing-start 1 --teacher-forcing-end 1` so prompts remain teacher-specified. Subsequent stages will attach scratchpad memories and hippocampal replay while continuing to rely on this modular scaffold.
+All scripts print per-phase summaries (behaviour, sleep, evaluation) and write JSON metrics for plotting. Adjust hyperparameters with `--help`. Prompts can be “teacher-only” by setting `--lambda-z 0` and `--teacher-forcing-start/end 1`. For fast-weight experiments, tune `--fast-lr/decay/alpha` and compare against the baseline (`--run-baseline`).
