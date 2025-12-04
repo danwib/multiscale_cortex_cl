@@ -152,6 +152,7 @@ class SNNClassifier(nn.Module):
         task_id: Optional[int] = None,
         return_spike_history: bool = False,
         noise_std: float = 0.0,
+        use_fast_weights: bool = True,
     ) -> Tuple[Tensor, Tensor, Optional[List[Tensor]]]:
         """
         Args:
@@ -192,8 +193,10 @@ class SNNClassifier(nn.Module):
         logits = logits_acc / self.time_steps
         context_features = last_layer_acc / self.time_steps
         task_logits = self.context_head(context_features)
-        fast_logits = self.readout.fast_forward(context_features.detach(), task_id)
-        logits = logits + fast_logits
+        fast_enabled = use_fast_weights and self.use_fast_weights
+        if fast_enabled:
+            fast_logits = self.readout.fast_forward(context_features.detach(), task_id)
+            logits = logits + fast_logits
         self._last_readout_input = context_features.detach()
         return logits, task_logits, spike_acc
 
@@ -305,6 +308,16 @@ class SNNClassifier(nn.Module):
                 return int(task_id.item())
             raise ValueError("Task id tensor must be scalar.")
         return int(task_id)
+
+    def forward_slow_only(
+        self,
+        x: Tensor,
+        prompt: Tensor,
+        task_id: Optional[int],
+        noise_std: float = 0.0,
+    ) -> Tensor:
+        logits, _, _ = self(x, prompt, task_id=task_id, noise_std=noise_std, use_fast_weights=False)
+        return logits
 
     def backbone_parameters(self):
         for layer in self.hidden_layers:

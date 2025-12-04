@@ -121,6 +121,7 @@ def evaluate(
     device: torch.device,
     task_id: int,
     use_self_prompt: bool = False,
+    use_fast_weights: bool = True,
 ) -> Tuple[float, float, float]:
     model.eval()
     criterion = nn.CrossEntropyLoss()
@@ -140,7 +141,13 @@ def evaluate(
                 prompt, _ = model.infer_prompt(x, update_state=True)
             else:
                 prompt = model.get_prompt(task_id=task_id, batch_size=x.size(0), device=device)
-            logits, task_logits, _ = model(x, prompt, task_id=task_id, noise_std=0.0)
+            logits, task_logits, _ = model(
+                x,
+                prompt,
+                task_id=task_id,
+                noise_std=0.0,
+                use_fast_weights=use_fast_weights,
+            )
             loss = criterion(logits, y)
             ctx_targets = torch.full((x.size(0),), task_id, dtype=torch.long, device=device)
             ctx_loss = context_criterion(task_logits, ctx_targets)

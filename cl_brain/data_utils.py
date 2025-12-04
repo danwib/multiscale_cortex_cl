@@ -66,6 +66,33 @@ def get_task3_parity_dataset(data_dir: str, train: bool = True):
     return ParityMNIST(root=data_dir, train=train, transform=transform)
 
 
+class ReplayBuffer(Dataset):
+    def __init__(self, capacity: int):
+        self.capacity = capacity
+        self.data = []
+        self.ptr = 0
+
+    def __len__(self):
+        return len(self.data)
+
+    def add(self, sample):
+        if len(self.data) < self.capacity:
+            self.data.append(sample)
+        else:
+            self.data[self.ptr] = sample
+            self.ptr = (self.ptr + 1) % self.capacity
+
+    def sample(self, batch_size: int):
+        if len(self.data) == 0:
+            return None
+        indices = torch.randint(0, len(self.data), (batch_size,))
+        batch = [self.data[i] for i in indices]
+        xs = torch.stack([b[0] for b in batch])
+        ys = torch.tensor([b[1] for b in batch], dtype=torch.long)
+        task_ids = torch.tensor([b[2] for b in batch], dtype=torch.long)
+        return xs, ys, task_ids
+
+
 @dataclass
 class TaskBuffer:
     data: torch.Tensor
