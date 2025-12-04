@@ -136,6 +136,8 @@ def main():
     print_metrics("Task 2 eval (self prompts)", task2_self_metrics)
     print_metrics("Task 1 after Task 2 (teacher prompts)", task1_after_teacher)
     print_metrics("Task 1 after Task 2 (self prompts)", task1_after_self)
+    log_prompt_diagnostics(model, task1_loader, device, task_id=0, label="Task 1")
+    log_prompt_diagnostics(model, task2_loader, device, task_id=1, label="Task 2")
 
     run_context_probe(model, task1_loader, task2_loader, device, args.context_prime_steps)
     save_dir = Path(args.save_dir)
@@ -189,6 +191,42 @@ def _prime_and_run(model, loader, sample, device, steps):
     logits, ctx_logits, _ = model(sample, prompt_sample, noise_std=0.0)
     ctx_pred = ctx_logits.argmax(dim=-1).item()
     return logits, ctx_pred
+
+
+def log_prompt_diagnostics(model, loader, device, task_id: int, label: str):
+    """Report z-distance stats and context confusion under self prompts."""
+    model.eval()
+    model.reset_context_state()
+    distances = []
+    confusion = torch.zeros(model.num_tasks, model.num_tasks, dtype=torch.long)
+    with torch.no_grad():
+        for x, _ in loader:
+            x = x.to(device)
+            teacher_prompt = model.get_prompt(task_id=task_id, batch_size=x.size(0), device=device)
+            inferred_prompt, _ = model.infer_prompt(x, update_state=True)
+            dist = (inferred_prompt - teacher_prompt).norm(dim=1).cpu()
+            distances.append(dist)
+            _, ctx_logits, _ = model(x, inferred_prompt, noise_std=0.0)
+            preds = ctx_logits.argmax(dim=-1).cpu()
+            for pred in preds:
+                confusion[task_id, pred.item()] += 1
+    if distances:
+        dist_cat = torch.cat(distances)
+        mean_dist = dist_cat.mean().item()
+        std_dist = dist_cat.std(unbiased=False).item()
+    else:
+        mean_dist = float("nan")
+        std_dist = float("nan")
+    print(
+        f"[Diagnostics] {label}: ||z_infer - z_task|| mean={mean_dist:.4f}, std={std_dist:.4f}"
+    )
+    total = confusion[task_id].sum().item()
+    if total > 0:
+        probs = confusion[task_id].float() / total
+        print(
+            f"[Diagnostics] {label}: context confusion row (self prompts) = "
+            f"{probs.tolist()}"
+        )
 
 
 if __name__ == "__main__":

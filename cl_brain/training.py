@@ -174,11 +174,11 @@ def train_task2_with_stability(
             y2 = y2.to(device)
             optimizer.zero_grad()
 
-            teacher_prompt = model.get_prompt(task_id=task2_id, batch_size=x2.size(0), device=device)
+            teacher_prompt = model.get_prompt(
+                task_id=task2_id, batch_size=x2.size(0), device=device
+            )
             inferred_prompt, _ = model.infer_prompt(x2, update_state=True)
-            use_teacher_prompt = random.random() < tf_prob
-            prompt_task2 = teacher_prompt if use_teacher_prompt else inferred_prompt
-            logits2, task_logits2, _ = model(x2, prompt_task2, noise_std=config.noise_std)
+            logits2, task_logits2, _ = model(x2, teacher_prompt, noise_std=config.noise_std)
             task_loss = criterion(logits2, y2)
             ctx_targets = torch.full((x2.size(0),), task2_id, dtype=torch.long, device=device)
             ctx_loss = context_criterion(task_logits2, ctx_targets)

@@ -112,6 +112,8 @@ class SNNClassifier(nn.Module):
         self.readout = nn.Linear(prev_size, output_size)
         self.context_head = nn.Linear(prev_size, num_tasks)
         self.task_embedding = nn.Embedding(num_tasks, prompt_dim)
+        for param in self.task_embedding.parameters():
+            param.requires_grad_(False)
         self.context_input = nn.Linear(input_size, context_hidden_dim)
         self.context_rnn = ContextRNN(
             input_dim=context_hidden_dim,
